@@ -1,75 +1,88 @@
-# Plan: Tingkatkan Skor Kompetisi Kaggle "Name That LLM"
+# Plan: Tingkatkan Skor Kompetisi Kaggle "Name That LLM" (Final, siap implementasi)
 
 ## Konteks
-- Kompetisi: Name That LLM (multi-class text classification: teks -> LLM pembuat)
-- Skor terbaik saat ini: 0.425 (notebook terakhir: `name-that-llm-modernbert-large-tf-idf-blend-ald`)
-- Model saat ini: ModernBERT-large + TF-IDF blend
-- Masalah yang dicurigai: training tidak menyimpan checkpoint; ragu apakah model salah dipilih
+- Kompetisi: Name That LLM (multi-class text classification: teks -> LLM pembuat, 18 kelas)
+- Skor terbaik saat ini: 0.425 (notebook: `name-that-llm-modernbert-large-tf-idf-blend-ald`)
+- Model baseline: ModernBERT-large + TF-IDF + LogisticRegression blend
+- Data: train 2699 baris, test 3 baris, 18 labels, GroupKFold by `prompt_id`
+- Lingkungan: Kaggle GPU T4 x2, Internet OFF, < 9h, model dari `/kaggle/input/models/.../modernbert-large`
+
+## Analisis masalah (berdasarkan kode notebook aktual)
+Masalah bukan pilihan model, melainkan pipeline training:
+
+1. **Overfit parah** — Loss training turun ke `0.0000` pada epoch 5-8 di semua 5 fold. Model menghafati training data. Inference menggunakan model dari **epoch terakhir** (overfit), bukan checkpoint terbaik.
+2. **Tidak ada checkpoint** — Tidak ada `torch.save` sama sekali. Model dihapus (`del model`) setelah setiap fold. Tidak ada pemilihan model berdasarkan validation score.
+3. **Scheduler dipanggil sebelum `optimizer.step()`** — Warning PyTerima: `sch.step()` sebelum `opt.step()`, learning rate schedule terlewat satu nilai.
+4. **Hanya 1 seed** (`SEEDS = (42,)`) — kurang stabil.
+5. **Tidak ada early stopping** — Training paksa 8 epoch penuh meski validation mungkin sudah tidak membaik sejak epoch 3-4.
 
 ## Keputusan Arsitektur
-**Tetap lanjutkan dengan model yang sudah dipilih (ModernBERT-large + TF-IDF) sebagai baseline, tetapi perbaiki pipeline training terlebih dahulu sebelum mempertimbangkan pergantian model.** Jangan beralih model sepenuhnya saat ini karena:
-1. Tidak ada bukti bahwa arsitektur saat ini adalah botleneck utama — kemungkinan besar masalah adalah tidaknya checkpoint / CV / ensembling yang andal.
-2. Pergantian model memerlukan retraining dari nol dan akan menghabiskan submission slot tanpa jaminan improvement.
-3. Blend TF-IDF + transformer adalah pendekatan yang valid dan sering menembus top leaderboard dalam kompetisi deteksi/atribusi LLM.
+**Tetap lanjutkan dengan ModernBERT-large + TF-IDF sebagai baseline.** Jangan perganti model sepenuhnya saat ini karena:
+1. Tidak ada bukti bahwa arsitektur adalah botleneck — masalah utama adalah overfit + tidaknya checkpoint.
+2. Pergantian model memerlukan retraining dari nol dan menghabiskan submission slot tanpa jaminan improvement.
+3. Blend transformer + TF-IDF adalah pendekatan valid untuk kompetisi ini.
 
-Kriteria pergantian model (hanya jika diterapkan semua poin di bawah dan skor masih stagnan 2-3 putaran submit):
+Kriteria pergantian model (hanya setelah semua tindakan di bawah diterapkan dan skor stagnan 2–3 putaran submit):
 - Coba DeBERTa-v3-large / RoBERTa-large / E5-large sebagai encoder pengganti ModernBERT
-- Bandingkan dengan validasi konsisten (k-fold) sebelum submit
+- Bandingkan dengan validation konsisten (k-fold) sebelum submit
 
 ## Tindakan Prioritas Tinggi (segera dilakukan)
 
-### 1. Simpan checkpoint terbaik selama training
-Masalah utama yang disebutkan: training tidak menyimpan hasil sebelumnya. Perbaiki agar:
-- Setiap epoch, evaluasi pada validation set
-- Simpan model (state_dict) dengan validation score terbaik (loss terendah / accuracy tertinggi, tergantung metrik kompetisi)
-- Saat inference, muat checkpoint terbaik, bukan model dari epoch terakhir
-- Opsional: simpan checkpoint setiap N epoch untuk resume jika training terganggu (Kaggle kernel bisa terputus)
+### 1. Evaluasi per epoch + simpan checkpoint terbaik
+Di dalam loop training per fold, setelah setiap epoch:
+- Evaluasi model pada validation set (hitung validation loss dan/atau balanced accuracy)
+- Simpan `model.state_dict()` ke `/kaggle/working/checkpoint_best_fold{fold}.pt` jika validation score terbaik
+- Saat inference di akhir fold, muat checkpoint terbaik, bukan model dari epoch terakhir
+- Hapus model dari GPU setelah selesai untuk mengosongkan memori
 
-### 2. Implementasikan k-fold Cross-Validation (minimal 5-fold)
-Hindari evaluasi pada satu split train/val saja yang mungkin tidak representatif. Dengan k-fold:
-- Dapatkan estimasi skor yang lebih stabil dan kurang overfit
-- Dapatkan banyak model (satu per fold) yang siap untuk di-ensemble/blend
-- Pengambilan keputusan pergantian model menjadi lebih berbasis data
+### 2. Early stopping
+- Jika validation loss tidak membaik selama N epoch berturut-turut (patience=2), hentikan training awal untuk fold tersebut
+- Hindari overfit lebih lanjut
 
-### 3. Blend / Ensemble prediksi
-Notebook sudah menyebutkan "blend" namun pastikan prosesnya benar:
-- Kumpulkan prediksi (probabilitas per kelas) dari setiap fold / model
-- Blend dengan rata-rata tertimbang (weighted average) atau stacking sederhana (logistic regression / model kecil pada out-of-fold prediksi)
-- Tuning bobot pada validation set, jangan langsung pada test/public leaderboard
+### 3. Perbaiki urutan optimizer & scheduler
+Urutkan menjadi:
+```python
+scaler.step(opt)
+scaler.update()
+sch.step()     # sch.step() SETELAH opt.step()
+opt.zero_grad()
+```
 
-### 4. Verifikasi metrik kompetisi
-Pastikan metrik yang dioptimasi sesuai kompetisi (apakah log loss, accuracy, atau macro-F1) dan arahnya (naik/turun lebih baik). Jika log loss, optimalkan probabilitas terkalibrasi, bukan hanya label preds.
+### 4. Tambah lebih banyak seed
+- Ubah `SEEDS = (42,)` menjadi `SEEDS = (42, 123, 2024)` misalnya, atau minimal 3 seed
+- Rata-rati prediksi OOF dan test dari semua seed untuk stabilitas
 
-## Tindakan Sedang (setelah checkpoint + CV berjalan)
+### 5. Pertahankan k-fold 5 × GroupKFold by `prompt_id`
+- Sudah benar. Pertahankan.
+- Pastikan setiap fold memiliki model checkpoint tersendiri
 
-### 5. Feature engineering tambahan (ringan, tinggi efek)
-Tambahkan fitur ringan sebagai tambahan pada embedding transformer:
-- Panjang teks, jumlah kata/kata unik, rasio huruf besar
-- Jumlah tanda baca, kata polaritas sederhana
-- Perplexity dari bahasa model kecil (jika tersedia/waktu izinkan)
-Gabungkan dengan TF-IDF atau sampaikan sebagai fitur tambahan ke classifier akhir.
+### 6. Blend weight tuning (sudah ada, pertahankan)
+- Blend weight dipilih berdasarkan OOF balanced accuracy (sudah benar, jangan pakai test/public leaderboard)
+- Pertahankan rentang `BLEND_WEIGHTS = np.round(np.arange(0.0, 1.01, 0.1), 2)` atau perhalus ke 0.05 di sekitar terbaik
 
-### 6. Coba model alternatif pada satu fold
-Jangan ganti seluruh pipeline. Latih satu model pendekatan lain (mis. DeBERTa-v3-large atau RoBERTa-large) pada satu fold saja, bandingkan validation score dengan ModernBERT-large. Jika lebih baik secara konsisten, baru dipertimbangkan untuk diganti pada semua fold.
+## Estimasi efek perubahan
+- Checkpoint terbaik + early stopping: mencegah inference menggunakan model overfit (epoch 8). Harapan improvement signifikan karena loss validation kemungkinan sudah naik sejak epoch 4-5.
+- Perbaikan urutan scheduler: learning rate schedule yang benar, stabilitas training lebih baik.
+- Multi-seed: OOF dan test prediction lebih stabil, mengurangi variansi.
 
 ## Validasi & Kriteria Keputusan
 
 | Tahap | Kriteria Sukses | Tindakan Selanjutnya |
 |---|---|---|
-| Checkpoint + CV | Validation score stabil antar fold (selisih < 0.02) | Lanjut ke blending |
-| Blend | Skor blend > skor model tunggal secara konsisten | Submit ke public leaderboard |
+| Checkpoint + early stopping | Validation loss balanced antar fold, tidak ada overfit ke 0.0000 | Lanjut ke multi-seed + blend |
+| Multi-seed | OOF balanced accuracy stabil (selisih antar seed < 0.01) | Submit ke public leaderboard |
 | Model alternatif | Model lain +0.01+ di validation vs baseline | Pertimbangkan pergantian model |
 | Pergantian model | Setelah semua di atas dilakukan dan stagnan | Ganti ke model dengan bukti lebih baik |
 
 ## Rollback / Aman
-- Simpan notebook dan model hasil training sebelumnya sebagai cadangan sebelum perubahan besar.
-- Jangan submit lebih dari satu kali per hari kecuali sudah yakin ada improvement (hindari buang submission slot).
+- Simpan notebook asli sebagai cadangan sebelum perubahan besar.
+- Simpan checkpoint terbaik di `/kaggle/working/` (tidak hilang dalam sesi yang sama).
+- Jangan submit lebih dari sekali per hari kecuali sudah yakin ada improvement (hindari buang submission slot).
 - Simpan output prediksi test dari setiap eksperimen untuk dibandingkan nanti.
 
 ## Pertanyaan Terbuka (perlu konfirmasi dari Anda)
-1. Metrik kompetisi yang digunakan: apakah log loss (semakin rendah semakin baik) atau accuracy/F1 (semakin tinggi semakin baik)? Skor 0.425 merujuk pada metrik apa?
-2. Apakah Anda memiliki akses untuk melihat source code notebook terakhir Anda (agar checkpoint/CV dapat ditambahkan secara tepat)?
-3. Apakah Anda terbuka untuk mencoba model alternatif (DeBERTa/RoBERTa/E5) jika ModernBERT stagnan setelah perbaikan pipeline?
+1. Metrik kompetisi yang digunakan: apakah balanced accuracy, log loss, atau accuracy? Skor 0.425 merujuk pada metrik apa? (Kode Anda menggunakan `balanced_accuracy_score` untuk OOF selection.)
+2. Apakah Anda ingin saya memberikan patch kode konkret (diff) untuk cell training di notebook Anda, atau cukup rencana ini?
 
 ## File Plan
 - Path: /workspace/app/.kilo/plans/name-that-llm-improvement-plan.md
